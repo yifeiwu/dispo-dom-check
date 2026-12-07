@@ -56,7 +56,7 @@ export type ScoringConfig = Omit<DeepWiden<typeof DEFAULT_CONFIG>, 'verdictBands
 };
 
 export const DEFAULT_CONFIG = {
-  modelVersion: '1.12.0',
+  modelVersion: '1.13.0',
 
   /** Additive evidence starts from a neutral midpoint rather than from zero or from full trust. */
   neutralBase: 50,
@@ -290,6 +290,13 @@ export const DEFAULT_CONFIG = {
     /** Renewal-to-registration ratio, applied only inside the first registration term. */
     renewalRatioHigh: { threshold: 10, points: -6 },
     renewalRatioModerate: { threshold: 5, points: -3 },
+    /**
+     * Authoritative nameservers whose entire delegation set lives on a free subdomain, a bottom-tier
+     * suffix or a steeply discounted one. Placed in `economics` rather than `configuration` because it
+     * prices the cost basis of the control domain — and on the `.com` mail-only farms this exists to
+     * catch, `configuration` is already resting on its -10 floor while `economics` sits at 0.
+     */
+    disposableDelegation: -6,
   },
 
   age: {
@@ -353,6 +360,12 @@ export const DEFAULT_CONFIG = {
     /** The only negatives are affirmative misconfigurations, never absence. */
     spfPermitAll: -4,
     liveSiteWithoutSpf: -3,
+    /**
+     * Inbound MX paired with an SPF policy that lists zero sending mechanisms (`v=spf1 -all`) on a
+     * domain serving no website. Fires on 185 abuse families and 0 legitimate ones, moving 24 siteless
+     * receive-only domains out of `unclear` into an actionable band while sparing working sites.
+     */
+    receiveOnlySpf: -4,
   },
 
   configuration: {
@@ -361,6 +374,11 @@ export const DEFAULT_CONFIG = {
     /** Mail configured and nothing else at all: a domain that exists only to receive. */
     mailOnlyZone: -10,
     titleMatchesDomain: 4,
+    /**
+     * Chosen unanimously (5/5 folds) by the cross-validated sweep from zero: pulls four templated
+     * multi-domain zones out of a legitimate band at zero false-positive cost.
+     */
+    unbackedInZoneNs: -4,
   },
 
   /*

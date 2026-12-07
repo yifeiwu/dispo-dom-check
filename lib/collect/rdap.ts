@@ -109,6 +109,7 @@ export async function collectRdap(
   domain: string,
   suffix: string,
   timeoutMs: number,
+  now?: number,
 ): Promise<{ facts: RegistrationFacts; sourceUrl: string }> {
   const bootstrap = await loadBootstrap(Math.floor(timeoutMs / 2));
   const base = findRdapBase(bootstrap, suffix);
@@ -155,6 +156,6 @@ export async function collectRdap(
       registrarIanaId: registrarEntity?.publicIds?.find((id) => id.type?.includes('IANA'))?.identifier,
       registrantOrg,
       nameservers: (response.nameservers ?? []).map((ns) => ns.ldhName),
-    }),
+    }, now),
   };
 }

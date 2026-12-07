@@ -1,6 +1,6 @@
 # Scoring model
 
-Model version: `1.12.0`
+Model version: `1.13.0`
 
 This document is the reasoning, not the numbers. The implementation lives in
 [`lib/scoring/weights.ts`](../lib/scoring/weights.ts), which is the single place any weight,
@@ -1172,6 +1172,46 @@ decide. The audit prints such cases as `KEEP bands disagree` rather than hiding 
 number was consulted first, and three signals currently carry that tier.
 
 ## Changelog
+
+### 1.13.0
+
+Three zero-request signals and four collector/scoring fixes, all measured offline by re-parsing the
+stored transcripts with the replay clock pinned to `recordedAt` in `collectRdap` and `collectWhois`.
+Family-weighted AUC rises from 0.961 to 0.963, legitimate domains in an actionable band stay at 7,
+actionable abuse verdicts rise by 60 (`unclear` falling from 1,059 to 1,003), and abuse domains in a
+legitimate band fall from 167 to 163. Every new signal clears the rarity gate and tiers as
+`KEEP measurably useful`.
+
+- **`mail.receive_only_spf` (-4).** An SPF record listing zero sending mechanisms (`v=spf1 -all`) on a
+  domain with configured inbound MX and no substantive website states in the zone's own words that the
+  mailbox accepts messages and never sends a reply. Fires on 185 abuse families and 0 legitimate ones,
+  moving 24 siteless domains out of `unclear` into an actionable band while sparing working sites.
+- **`configuration.unbacked_in_zone_ns` (-4).** Chosen 5/5 folds from zero by the cross-validated
+  sweep. When the registration record delegates to external nameservers while the zone's own apex `NS`
+  claims to sit inside the domain's namespace, the zone is being answered from a generic multi-domain
+  template. Fires on 28 abuse families and 1 established ISP domain, pulling 4 abuse domains out of a
+  legitimate band at zero false-positive cost.
+- **`economics.disposable_delegation` (-6).** Prices the external authoritative nameserver set against
+  the same bottom-tier price, steep-renewal and free-subdomain criteria the domain itself faces,
+  closing the loophole where a mainstream `.com` fronts bulk farm infrastructure (`23` abuse families,
+  `0` legitimate). Requiring every nameserver in the set to match spares diversified enterprise DNS
+  (`azure-dns` and `ultradns` spread glue across `.com`, `.net`, `.org` and `.info`). Extending the
+  check to unrecognised MX hosts was measured and declined after touching `saiphblack.com` at 50 and
+  costing 0.0003 of AUC.
+- **`combo.farm_profile` now reaches free subdomains.** `providerScoped` skips RDAP and WHOIS, so
+  `ageDays` is always `null` on a `free_subdomain` and the `age < 366` check had made the free-subdomain
+  branch dead code since `1.2.0`. Treating `free_subdomain` as satisfying the term check (unless
+  `signup.paid_tenant` fired) activates 45 abuse families and 0 legitimate ones, moving 37 siteless
+  free-subdomain farms out of `unclear` into `high_risk`.
+- **`configuration.title_matches_domain` now requires a substantive site.** Error and parking responses
+  (`409`, `520`, `525`, default parking pages) echo the `Host` header into `<title>` and were earning
+  +4 on 235 non-substantive abuse pages; gating on `substantive` drops the abuse firing rate from 10%
+  to 4% with zero legitimate band changes.
+- **Clause-scoped `<title>` pairs and `disposable` flag parity.** `matchDisposableTitle` now pairs
+  dispositive product modifiers (`disposable`, `throwaway`, `burner`, `10-minute`) with mail nouns
+  inside a single title clause alongside Arabic and Vietnamese product names, recovering titles like
+  Guerrilla Mail's, Mailsac's and Mohmal's without matching cross-clause copy, and `deriveFlags` now
+  raises `disposable` whenever `dispositivelyDisposable` triggers.
 
 ### 1.12.0
 

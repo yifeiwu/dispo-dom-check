@@ -206,7 +206,7 @@ export async function collectSite(
           ? `Redirects to ${redirectTarget?.provider ?? redirectTarget?.host} parking`
           : undefined),
     titleMatchesDomain: Boolean(
-      !redirectedOffDomain &&
+      substantive &&
         title &&
         label.length >= 3 &&
         title.toLowerCase().replace(/[^a-z0-9]/g, '').includes(label.replace(/[^a-z0-9]/g, '')),

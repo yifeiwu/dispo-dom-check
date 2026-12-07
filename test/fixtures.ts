@@ -660,3 +660,70 @@ export const checkMailBlocksForRejectedReasons = (): DomainFacts =>
     risk: 40,
     text: 'Invalid domain',
   });
+
+/**
+ * A siteless free-subdomain registration with configured mail, where `providerScoped` skips RDAP and
+ * WHOIS so `ageDays` is `null`. `combo.farm_profile` must reach this without an age date.
+ */
+export const freeSubdomainMailFarm = (): DomainFacts =>
+  facts({
+    meta: {
+      domain: 'farm42.eu.cc',
+      suffix: 'eu.cc',
+      label: 'farm42',
+      submittedHost: 'farm42.eu.cc',
+      fromEmailAddress: false,
+      relayDomain: false,
+      analysedAt: NOW,
+      providerSuffix: { suffix: 'eu.cc', provider: 'free subdomain provider', kind: 'free_subdomain' },
+    },
+    dns: {
+      ...EMPTY_DNS,
+      mx: [{ priority: 10, host: 'mx.unrecognised-host.example' }],
+      ns: ['ns1.example.net'],
+    },
+    signup: { class: 'unknown_host', matchedHost: 'mx.unrecognised-host.example', selfHosted: false },
+    sources: [
+      { source: 'dns', status: 'ok', elapsedMs: 10 },
+      { source: 'rdap', status: 'skipped', reason: 'Registration belongs to provider', elapsedMs: 0 },
+      { source: 'whois', status: 'skipped', reason: 'Registration belongs to provider', elapsedMs: 0 },
+      { source: 'mail', status: 'ok', elapsedMs: 10 },
+      { source: 'signup', status: 'ok', elapsedMs: 10 },
+      { source: 'pricing', status: 'skipped', reason: 'No registry price', elapsedMs: 0 },
+      { source: 'site', status: 'ok', elapsedMs: 10 },
+      { source: 'checkmail', status: 'unsupported', reason: 'No API key is configured', elapsedMs: 0 },
+    ],
+  });
+
+/**
+ * A mainstream `.com` whose authoritative nameservers sit on a throwaway-priced suffix, paired with
+ * a synthesized in-zone apex NS set and a receive-only `v=spf1 -all` policy.
+ */
+export const disguisedMainstreamFarm = (): DomainFacts =>
+  facts({
+    registration: {
+      via: 'rdap',
+      creation: daysAgo(50),
+      expiry: yearsAhead(0.86),
+      statuses: ['clienttransferprohibited'],
+      nameservers: ['ns1.farmhub.live', 'ns2.farmhub.live'],
+      termYears: 1,
+    },
+    dns: {
+      ...EMPTY_DNS,
+      ns: ['ns1.example.com', 'ns2.example.com'],
+      mx: [{ priority: 10, host: 'mail.example.com' }],
+      txt: ['v=spf1 -all'],
+      mailHostExists: true,
+    },
+    mail: { ...EMPTY_MAIL, spf: 'v=spf1 -all', spfAllQualifier: '-all' },
+    signup: { class: 'self_hosted', matchedHost: 'mail.example.com', selfHosted: true },
+    delegation: {
+      registryNs: [
+        { host: 'ns1.farmhub.live', suffix: 'live', registration: 3.12, renewalRatio: 10.6 },
+        { host: 'ns2.farmhub.live', suffix: 'live', registration: 3.12, renewalRatio: 10.6 },
+      ],
+    },
+    pricing: { suffix: 'com', registration: 10.5, renewal: 11.2, renewalRatio: 1.07 },
+  });
+

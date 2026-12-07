@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { collectDns, query, txtAtFollowingCname } from '@/lib/collect/dns';
 import { classifyDkimProvider } from '@/lib/data/dns-services';
+import { inspectDelegation } from '@/lib/data/delegated-economics';
 import { detectRegistrarDefault } from '@/lib/data/registrar-defaults';
 import { classifyRedirectTarget } from '@/lib/data/redirect-targets';
 import { registrarDefaultFarm } from './fixtures';
@@ -140,5 +141,16 @@ describe('bundled stateless classifiers', () => {
     );
     profile.registration = { ...profile.registration!, registrar: 'Another Registrar', registrarIanaId: '9999' };
     expect(detectRegistrarDefault(profile.registration, profile.dns, profile.signup)).toBeUndefined();
+  });
+
+  it('prices external nameserver suffixes while exempting presence-gated registries and in-zone hosts', () => {
+    const profile = registrarDefaultFarm();
+    profile.registration = { ...profile.registration!, nameservers: ['ns1.farmhub.xyz', 'ns2.farmhub.de'] };
+    profile.dns = { ...profile.dns!, ns: ['ns1.example.sbs'] };
+
+    const delegation = inspectDelegation('example.sbs', profile.registration, profile.dns);
+    expect(delegation?.zoneNs).toBeUndefined();
+    expect(delegation?.registryNs?.[0].registration).toBeLessThan(5);
+    expect(delegation?.registryNs?.[1].registration).toBeUndefined();
   });
 });

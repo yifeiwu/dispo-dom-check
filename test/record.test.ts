@@ -142,8 +142,22 @@ describe('analysis clock', () => {
     return input;
   };
 
+  const stubAnalysisFetch = (rdapBody = '{}') =>
+    stubFetch((url) => {
+      if (url.includes('data.iana.org/rdap/dns.json')) {
+        return new Response(
+          JSON.stringify({ services: [[['com'], ['https://rdap.example.com']]] }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('rdap.example.com/domain/')) {
+        return new Response(rdapBody, { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
   it('reads the clock when no instant is supplied', async () => {
-    stubFetch(() => new Response('{}', { status: 200 }));
+    stubAnalysisFetch();
     const before = Date.now();
 
     const result = await analyze(asOk('example.com'));
@@ -152,12 +166,29 @@ describe('analysis clock', () => {
   });
 
   it('dates the analysis from the supplied instant, so a replay is not a different measurement', async () => {
-    stubFetch(() => new Response('{}', { status: 200 }));
+    stubAnalysisFetch();
     const captured = '2026-08-17T02:05:29.798Z';
 
     const result = await analyze(asOk('example.com'), { analysedAt: captured });
 
     expect(result.facts.meta.analysedAt).toBe(captured);
+  });
+
+  it('derives first-term periods against the supplied instant rather than today', async () => {
+    stubAnalysisFetch(
+      JSON.stringify({
+        events: [
+          { eventAction: 'registration', eventDate: '2025-10-01T00:00:00Z' },
+          { eventAction: 'expiration', eventDate: '2026-10-01T00:00:00Z' },
+        ],
+        status: ['client transfer prohibited'],
+      }),
+    );
+
+    const result = await analyze(asOk('example.com'), { analysedAt: '2026-08-15T00:00:00Z' });
+
+    expect(result.facts.registration?.termYears).toBe(1);
+    expect(result.score.signals.map((signal) => signal.id)).toContain('age.expiring_unrenewed');
   });
 
   /** The property the audit actually depends on: the same transcript scores the same whenever it is read. */

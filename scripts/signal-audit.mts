@@ -291,6 +291,7 @@ const SIGNAL_SOURCES: Record<string, string[]> = {
   'signup.checkmail': ['checkmail'],
   'economics.first_year_price': ['pricing'],
   'economics.renewal_ratio': ['pricing', 'rdap', 'whois'],
+  'economics.disposable_delegation': ['dns', 'rdap', 'whois', 'pricing'],
   'age.first_seen': ['rdap', 'whois'],
   'age.single_year_term': ['rdap', 'whois'],
   'age.expiring_unrenewed': ['rdap', 'whois'],
@@ -300,8 +301,10 @@ const SIGNAL_SOURCES: Record<string, string[]> = {
   'mail.bimi': ['mail'],
   'mail.spf_permit_all': ['mail'],
   'mail.no_spf_with_site': ['mail', 'site'],
+  'mail.receive_only_spf': ['dns', 'mail', 'site'],
   'configuration.record_breadth': ['dns'],
   'configuration.title_matches_domain': ['site'],
+  'configuration.unbacked_in_zone_ns': ['dns', 'rdap', 'whois'],
   'site.substantive_content': ['site'],
   'site.parked': ['site'],
   // Both halves of the confirmation: the served response, and the addresses it is checked against.

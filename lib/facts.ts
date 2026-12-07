@@ -302,6 +302,26 @@ export type RegistrarDefaultFacts = {
   forwardingMx: string;
 };
 
+export type DelegatedHostFacts = {
+  host: string;
+  suffix: string;
+  freeSubdomain?: string;
+  registration?: number;
+  renewalRatio?: number;
+};
+
+/**
+ * Suffix economics for external authoritative nameservers this domain delegates DNS to.
+ *
+ * Each group is populated only where every host in the set sits outside the domain's own zone, so a
+ * signal requiring the whole delegation set to live on throwaway suffixes can test `every` directly
+ * without re-deriving which hosts were external.
+ */
+export type DelegationFacts = {
+  zoneNs?: DelegatedHostFacts[];
+  registryNs?: DelegatedHostFacts[];
+};
+
 export type DomainFacts = {
   meta: FactsMeta;
   registration?: RegistrationFacts;
@@ -309,6 +329,7 @@ export type DomainFacts = {
   mail?: MailFacts;
   signup?: SignupFacts;
   registrarDefault?: RegistrarDefaultFacts;
+  delegation?: DelegationFacts;
   pricing?: PricingFacts;
   site?: SiteFacts;
   checkmail?: CheckMailFacts;

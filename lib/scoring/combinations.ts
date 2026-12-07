@@ -140,9 +140,13 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
       const cheap = cheaplyPriced(facts, cfg) || free;
       // Disposal is unbraked either because year one was discounted and the real price is never paid, or
       // because the suffix is at the bottom of the price table and there was never a real price to pay.
+      // A domain paying per seat for a business mail tenancy has put its own brake on disposal.
+      if (fired.has('signup.paid_tenant')) return false;
       const noBrakeOnDisposal = fired.has('economics.renewal_ratio') || free || deeplyDiscounted(facts, cfg);
       const age = ageDays(facts);
-      const insideFirstTerm = age !== null && age < 366;
+      // Registration sources are skipped for provider-issued subdomains, so a free subdomain has no
+      // registration period of its own and satisfies the term condition by construction.
+      const insideFirstTerm = free || (age !== null && age < 366);
       return cheap && noBrakeOnDisposal && insideFirstTerm && !hasSite(facts);
     },
     award: (_facts, cfg) => ({

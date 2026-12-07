@@ -405,6 +405,7 @@ export async function collectWhois(
   domain: string,
   suffix: string,
   timeoutMs: number,
+  now?: number,
 ): Promise<WhoisResult> {
   const server = findWhoisServer(suffix);
 
@@ -424,7 +425,7 @@ export async function collectWhois(
     throw new Error(`${server} closed the connection without sending a record`);
   }
 
-  const parsed = parseWhois(body);
+  const parsed = parseWhois(body, now);
 
   if (parsed.kind === 'refused') {
     throw new RateLimitedError(`${parsed.message} at ${server}`);

@@ -558,6 +558,10 @@ describe('a site that names itself a throwaway-inbox service', () => {
     ['Moakt - Temp Mail Disposable'],
     ['Email Sementara Gratis - Temporary Email Indonesia'],
     ['Correos Temporales'],
+    ['Guerrilla Mail - Disposable Temporary E-Mail Address'],
+    ['Mailsac: Disposable Test Email Addresses for QA & Developers'],
+    ['\u0645\u0647\u0645\u0644 | \u0623\u0648\u0644 \u0628\u0631\u064a\u062f \u0645\u0624\u0642\u062a \u0639\u0631\u0628\u064a'],
+    ['Email t\u1ea1m th\u1eddi mi\u1ec5n ph\u00ed'],
   ])('reads the declaration out of the title %s', async (title) => {
     stubNetwork(() => titled(title));
 
@@ -592,6 +596,28 @@ describe('a site that names itself a throwaway-inbox service', () => {
     expect(site.declaredDisposable).toBeUndefined();
   });
 
+  it('does not pair a modifier and a mail noun across separate title clauses', async () => {
+    stubNetwork(() => titled('Burner Studio | Sign up for our Email Newsletter'));
+
+    const site = await collectSite('example.com', undefined, 2_000);
+
+    expect(site.declaredDisposable).toBeUndefined();
+  });
+
+  it('withholds domain-branding credit from error and non-substantive pages echoing the host', async () => {
+    stubNetwork(
+      () =>
+        new Response(
+          '<html><head><title>DNS resolution error | example.com | Cloudflare</title></head><body>Error 1001</body></html>',
+          { status: 409 },
+        ),
+    );
+
+    const site = await collectSite('example.com', undefined, 2_000);
+
+    expect(site.titleMatchesDomain).toBe(false);
+  });
+
   it('declares itself even where the page is otherwise a placeholder', async () => {
     stubNetwork(() => new Response('<html><head><title>Temp Mail</title></head><body>x</body></html>'));
 
@@ -621,6 +647,7 @@ describe('a confirmed disposable provider cannot be argued back up', () => {
     expect(uncapped.legitimacy).toBeGreaterThan(DEFAULT_CONFIG.overrides.disposableCap);
     expect(capped.legitimacy).toBeLessThanOrEqual(DEFAULT_CONFIG.overrides.disposableCap);
     expect(capped.verdict).toBe('high_risk');
+    expect(capped.flags).toContain('disposable');
   });
 
   it('is a ceiling rather than an assignment, so ordering below it survives', () => {

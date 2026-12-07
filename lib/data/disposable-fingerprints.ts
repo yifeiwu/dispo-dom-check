@@ -105,7 +105,26 @@ export const DISPOSABLE_TITLE_FINGERPRINTS: readonly string[] = [
   '一時的なメール',
   '捨てメール',
   '임시 이메일',
+  'بريد مؤقت',
+  'بريد وهمي',
+  'ايميل مؤقت',
+  'email tạm thời',
+  'mail tạm thời',
+  'mail ảo',
 ];
+
+/**
+ * Product-naming modifiers paired with a mailbox noun inside the same title clause.
+ *
+ * Exact substring matching misses a title that inserts one adjective between the two words —
+ * "Disposable Temporary E-Mail" or "Disposable Test Email" — while loosening the phrase list itself
+ * risks matching prose. Requiring a dispositive modifier (`disposable`, `throwaway`, `burner`,
+ * `10-minute`) and a mail noun inside one clause of `<title>` closes the gap without widening the match
+ * beyond self-declared throwaway-inbox products.
+ */
+const TITLE_CLAUSE_SPLIT = /[|—–:\n]+/;
+const DISPOSABLE_TITLE_MODIFIER = /\b(disposable|throwaway|burner|10[- ]?minute)\b/;
+const DISPOSABLE_TITLE_NOUN = /\b(e-?mails?|mails?|inbox(?:es)?|mailbox(?:es)?)\b/;
 
 /**
  * The phrase a page title uses to name itself a disposable-mail service, or `undefined`.
@@ -116,5 +135,13 @@ export const DISPOSABLE_TITLE_FINGERPRINTS: readonly string[] = [
 export function matchDisposableTitle(title: string | undefined): string | undefined {
   if (!title) return undefined;
   const haystack = title.toLowerCase();
-  return DISPOSABLE_TITLE_FINGERPRINTS.find((phrase) => haystack.includes(phrase));
+  const exact = DISPOSABLE_TITLE_FINGERPRINTS.find((phrase) => haystack.includes(phrase));
+  if (exact) return exact;
+
+  for (const clause of haystack.split(TITLE_CLAUSE_SPLIT)) {
+    const modifier = clause.match(DISPOSABLE_TITLE_MODIFIER);
+    const noun = clause.match(DISPOSABLE_TITLE_NOUN);
+    if (modifier && noun) return `${modifier[1]} … ${noun[1]}`;
+  }
+  return undefined;
 }

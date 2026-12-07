@@ -147,5 +147,35 @@ export const KNOBS: Knob[] = [
       (cfg.signup as any).paidTenant = value;
     },
   },
+  {
+    id: 'mail.receiveOnlySpf',
+    current: DEFAULT_CONFIG.mail.receiveOnlySpf,
+    values: [0, -2, -4, -6],
+    reason:
+      'inbound MX paired with a zero-mechanism SPF forbidding all outbound sending on a domain with no website, entered at zero so the sweep decides whether it earns a weight',
+    apply: (cfg, value) => {
+      (cfg.mail as any).receiveOnlySpf = value;
+    },
+  },
+  {
+    id: 'configuration.unbackedInZoneNs',
+    current: DEFAULT_CONFIG.configuration.unbackedInZoneNs,
+    values: [0, -4, -6, -8, -10],
+    reason:
+      'zone apex NS claims to be in-zone while the registry delegation is external, entered at zero so every candidate competes against shipping nothing',
+    apply: (cfg, value) => {
+      (cfg.configuration as any).unbackedInZoneNs = value;
+    },
+  },
+  {
+    id: 'economics.disposableDelegation',
+    current: DEFAULT_CONFIG.economics.disposableDelegation,
+    values: [0, -4, -6, -8, -10],
+    reason:
+      'every authoritative nameserver sits on a throwaway-priced suffix, closing the loophole where a mainstream domain fronts bulk infrastructure',
+    apply: (cfg, value) => {
+      (cfg.economics as any).disposableDelegation = value;
+    },
+  },
 ];
 /* eslint-enable @typescript-eslint/no-explicit-any */

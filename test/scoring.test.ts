@@ -9,9 +9,11 @@ import {
   checkMailBlocksForRejectedReasons,
   checkMailClean,
   checkMailFlagsUnknownMx,
+  disguisedMainstreamFarm,
   disposableTokenDomain,
   establishedSmallBusiness,
   farmProfileDomain,
+  freeSubdomainMailFarm,
   hostedPlatformDomain,
   inZoneTempMailDomain,
   forwarderDomain,
@@ -338,6 +340,26 @@ describe('combinations', () => {
     expect(result.flags).not.toContain('farm_profile');
   });
 
+  it('reaches the farm profile on a siteless free subdomain where registration sources are skipped', () => {
+    const result = score(freeSubdomainMailFarm());
+    expect(result.ageDays).toBeUndefined();
+    expect(result.combinations.map((combo) => combo.id)).toContain('combo.farm_profile');
+    expect(result.flags).toContain('farm_profile');
+    expect(result.verdict).toBe('high_risk');
+  });
+
+  it('stands aside from the farm profile when a free subdomain pays per seat for business mail', () => {
+    const paid = freeSubdomainMailFarm();
+    paid.signup = {
+      class: 'paid_tenant',
+      provider: 'Google Workspace',
+      matchedHost: 'aspmx.l.google.com',
+      selfHosted: false,
+    };
+    const result = score(paid);
+    expect(result.combinations.map((combo) => combo.id)).not.toContain('combo.farm_profile');
+  });
+
   it('caps the total contribution from all combinations', () => {
     const result = score(farmProfileDomain());
     const total = result.combinations.reduce((sum, combo) => sum + Math.abs(combo.points), 0);
@@ -623,6 +645,8 @@ describe('explainability', () => {
       checkMailClean,
       checkMailFlagsUnknownMx,
       checkMailAgreesWithTempMail,
+      freeSubdomainMailFarm,
+      disguisedMainstreamFarm,
     ]) {
       for (const scored of score(build()).signals) {
         const weight = SIGNALS.find((signal) => signal.id === scored.id)!.weight(DEFAULT_CONFIG);
@@ -764,5 +788,52 @@ describe('determinism and config', () => {
 
   it('reports the model version that produced the score', () => {
     expect(score(establishedSmallBusiness()).modelVersion).toBe(DEFAULT_CONFIG.modelVersion);
+  });
+});
+
+describe('receive-only SPF and delegation structure', () => {
+  it('flags a siteless mail-receiving domain whose SPF forbids all sending', () => {
+    const result = score(disguisedMainstreamFarm());
+    const ids = result.signals.map((signal) => signal.id);
+    expect(ids).toContain('mail.receive_only_spf');
+    expect(ids).toContain('configuration.unbacked_in_zone_ns');
+    expect(ids).toContain('economics.disposable_delegation');
+    expect(result.narrative).not.toMatch(/\b(rdap|whois)\b/i);
+  });
+
+  it('spares defensive v=spf1 -all on a domain with no inbound mail', () => {
+    const noMail = disguisedMainstreamFarm();
+    noMail.dns = { ...noMail.dns!, mx: [] };
+    expect(score(noMail).signals.map((s) => s.id)).not.toContain('mail.receive_only_spf');
+  });
+
+  it('spares v=spf1 -all on a domain serving a real website', () => {
+    expect(score(modestNewBusiness()).signals.map((s) => s.id)).not.toContain(
+      'mail.receive_only_spf',
+    );
+  });
+
+  it('spares genuine vanity glue when the registration also delegates in-zone', () => {
+    const glued = disguisedMainstreamFarm();
+    glued.registration = {
+      ...glued.registration!,
+      nameservers: ['ns1.example.com', 'ns2.example.com'],
+    };
+    expect(score(glued).signals.map((s) => s.id)).not.toContain(
+      'configuration.unbacked_in_zone_ns',
+    );
+  });
+
+  it('spares diversified enterprise nameservers where only one TLD is discounted', () => {
+    const diversified = disguisedMainstreamFarm();
+    diversified.delegation = {
+      registryNs: [
+        { host: 'ns1.azure-dns.com', suffix: 'com', registration: 11.08, renewalRatio: 1 },
+        { host: 'ns4.azure-dns.info', suffix: 'info', registration: 3.6, renewalRatio: 6.15 },
+      ],
+    };
+    expect(score(diversified).signals.map((s) => s.id)).not.toContain(
+      'economics.disposable_delegation',
+    );
   });
 });

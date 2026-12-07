@@ -10,6 +10,7 @@ import { collectPricing } from './collect/pricing';
 import { collectSite } from './collect/site';
 import { collectCheckMail } from './collect/checkmail';
 import { detectRegistrarDefault } from './data/registrar-defaults';
+import { inspectDelegation } from './data/delegated-economics';
 import { hasRecordingContext } from './record';
 import {
   toSourceStatus,
@@ -109,6 +110,8 @@ async function runAnalysis(
 ): Promise<AnalysisResult> {
   const startedAt = Date.now();
   const analysedAt = options.analysedAt ?? new Date().toISOString();
+  const analysedAtMs = Date.parse(analysedAt);
+  const referenceNow = Number.isFinite(analysedAtMs) ? analysedAtMs : undefined;
 
   const remaining = () => Math.max(500, BUDGET.globalMs - (Date.now() - startedAt));
   const perSource = () => Math.min(BUDGET.perSourceMs, remaining());
@@ -167,7 +170,9 @@ async function runAnalysis(
             'rdap',
             `Registration belongs to ${input.providerSuffix?.provider}, not to this name`,
           )
-        : runFactCollector('rdap', () => collectRdap(input.domain, input.suffix, perSource())),
+        : runFactCollector('rdap', () =>
+            collectRdap(input.domain, input.suffix, perSource(), referenceNow),
+          ),
     ),
   ]);
   record(dnsResult);
@@ -207,7 +212,11 @@ async function runAnalysis(
   const [whoisResult, mailResult, pricingResult, siteResult, checkmailResult] = await Promise.allSettled([
     notify(
       whoisApplies
-        ? runFactCollector('whois', () => collectWhois(input.domain, input.suffix, whoisMs), whoisMs)
+        ? runFactCollector(
+            'whois',
+            () => collectWhois(input.domain, input.suffix, whoisMs, referenceNow),
+            whoisMs,
+          )
         : skipped<RegistrationFacts>(
             'whois',
             providerScoped
@@ -299,6 +308,7 @@ async function runAnalysis(
     mail,
     signup,
     registrarDefault: detectRegistrarDefault(registration, dns, signup),
+    delegation: inspectDelegation(input.domain, registration, dns),
     pricing,
     site,
     checkmail,

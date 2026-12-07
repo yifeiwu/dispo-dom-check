@@ -1,6 +1,14 @@
-import { ageDays, daysUntil, sourceUrlFor, type DomainFacts, type NameFacts } from '../facts';
+import {
+  ageDays,
+  daysUntil,
+  sourceUrlFor,
+  type DelegatedHostFacts,
+  type DomainFacts,
+  type NameFacts,
+} from '../facts';
 import { describeVmcFailure } from '../data/bimi-authorities';
 import { presenceRequirementFor } from '../data/presence-required-suffixes';
+import { isAtOrUnder } from '../hostname';
 import type { Dimension, ScoringConfig } from './weights';
 
 /**
@@ -106,6 +114,54 @@ function registrationSourceUrl(facts: DomainFacts): string | undefined {
  */
 function zoneBelongsToPlatform(facts: DomainFacts): boolean {
   return facts.meta.providerSuffix?.kind === 'tenant';
+}
+
+/**
+ * Whether an SPF record affirmatively declares that no host is authorised to send for this domain.
+ *
+ * Distinct from an absent SPF record, which is silence and never penalised alone. A record that lists
+ * no sending mechanism at all (`a`, `mx`, `ip4`, `ip6`, `include`, `redirect`, `exists`, `ptr`) and
+ * does not end in `+all` states in the domain's own words that outbound mail does not exist.
+ */
+function isReceiveOnlySpf(spf: string | undefined): boolean {
+  if (!spf) return false;
+  const tokens = spf.trim().split(/\s+/).slice(1);
+  if (tokens.length === 0) return false;
+  if (tokens.some((token) => token.toLowerCase() === '+all')) return false;
+  const hasMechanism = tokens.some((token) => {
+    const clean = token.replace(/^[+~?-]/, '').toLowerCase();
+    return (
+      clean === 'a' ||
+      clean.startsWith('a:') ||
+      clean.startsWith('a/') ||
+      clean === 'mx' ||
+      clean.startsWith('mx:') ||
+      clean.startsWith('mx/') ||
+      clean.startsWith('ip4:') ||
+      clean.startsWith('ip6:') ||
+      clean.startsWith('include:') ||
+      clean.startsWith('redirect=') ||
+      clean.startsWith('exists:') ||
+      clean === 'ptr' ||
+      clean.startsWith('ptr:')
+    );
+  });
+  return !hasMechanism && tokens.some((token) => /^[~?-]all$/i.test(token));
+}
+
+function isDisposableDelegatedHost(host: DelegatedHostFacts, cfg: ScoringConfig): boolean {
+  if (host.freeSubdomain) return true;
+  const deepest = cfg.economics.priceTiers.reduce((worst, tier) =>
+    tier.points < worst.points ? tier : worst,
+  );
+  if (host.registration !== undefined && host.registration < deepest.under) return true;
+  if (
+    host.renewalRatio !== undefined &&
+    host.renewalRatio >= cfg.economics.renewalRatioHigh.threshold
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -765,6 +821,24 @@ export const SIGNALS: readonly SignalDefinition[] = [
       };
     },
   },
+  {
+    id: 'mail.receive_only_spf',
+    dimension: 'mail',
+    label: 'Inbound mail configured while SPF forbids all sending',
+    rationale:
+      'A defensive `v=spf1 -all` is good practice on a parked or non-mail domain that accepts nothing. Published alongside active mail exchangers on a domain serving no website, it states in the domain\u2019s own zone that inbound mail is open while no host anywhere is authorised to send a reply — the exact shape of a mailbox configured solely to collect verification messages.',
+    weight: (cfg) => fixed(cfg.mail.receiveOnlySpf),
+    evaluate(facts, cfg) {
+      if (!facts.dns || facts.dns.mx.length === 0) return null;
+      if (facts.site?.substantive) return null;
+      if (!isReceiveOnlySpf(facts.mail?.spf)) return null;
+      return {
+        points: cfg.mail.receiveOnlySpf,
+        evidence: 'Inbound mail is configured while the SPF policy authorises no sender at all, with no website served',
+        sourceUrl: sourceUrlFor(facts, 'dns'),
+      };
+    },
+  },
   /*
    * There is deliberately no credit for a BIMI record.
    *
@@ -849,6 +923,61 @@ export const SIGNALS: readonly SignalDefinition[] = [
         points: cfg.configuration.titleMatchesDomain,
         evidence: `The page title refers to the domain's own name`,
         sourceUrl: facts.site.finalUrl,
+      };
+    },
+  },
+  {
+    id: 'configuration.unbacked_in_zone_ns',
+    dimension: 'configuration',
+    label: 'Zone claims in-zone nameservers while delegated externally',
+    rationale:
+      'When a domain is delegated at the registry to external nameservers while the zone itself answers with apex NS records inside its own namespace, the zone is being served from a generic multi-domain template rather than configured for this registration. Bulk DNS responders stamp `ns1.<domain>` onto every zone pointed at them to avoid maintaining per-domain records.',
+    weight: (cfg) => fixed(cfg.configuration.unbackedInZoneNs),
+    evaluate(facts, cfg) {
+      if (zoneBelongsToPlatform(facts)) return null;
+      const regNs = facts.registration?.nameservers ?? [];
+      const zoneNs = facts.dns?.ns ?? [];
+      if (regNs.length === 0 || zoneNs.length === 0) return null;
+      const domain = facts.meta.domain;
+      const regAllExternal = regNs.every((host) => !isAtOrUnder(host, domain));
+      const inZone = zoneNs.find((host) => isAtOrUnder(host, domain));
+      if (!regAllExternal || !inZone) return null;
+      return {
+        points: cfg.configuration.unbackedInZoneNs,
+        evidence: `The zone claims in-zone nameserver ${inZone} while the registration delegates to ${regNs[0]}`,
+        sourceUrl: sourceUrlFor(facts, 'dns'),
+      };
+    },
+  },
+  {
+    id: 'economics.disposable_delegation',
+    dimension: 'economics',
+    label: 'Authoritative nameservers live on a throwaway suffix',
+    rationale:
+      'Buying a mainstream `.com` avoids the suffix-price penalty on the domain itself, while bulk farms routinely stand up the authoritative nameservers serving the batch under a single throwaway registration. Requiring every nameserver in the delegation set to sit on a free subdomain, a bottom-tier priced suffix or a steeply discounted one spares diversified enterprise DNS — which spreads glue across `.com`, `.net`, `.org` and `.info` — while catching batches backed by a disposable control domain.',
+    weight: (cfg) => fixed(cfg.economics.disposableDelegation),
+    evaluate(facts, cfg) {
+      if (!registrationApplies(facts) || !facts.delegation) return null;
+      const { zoneNs, registryNs } = facts.delegation;
+      const matchedNs =
+        (zoneNs && zoneNs.length > 0 && zoneNs.every((host) => isDisposableDelegatedHost(host, cfg))
+          ? zoneNs[0]
+          : undefined) ??
+        (registryNs &&
+        registryNs.length > 0 &&
+        registryNs.every((host) => isDisposableDelegatedHost(host, cfg))
+          ? registryNs[0]
+          : undefined);
+
+      if (!matchedNs) return null;
+
+      const why = matchedNs.freeSubdomain
+        ? `under the free .${matchedNs.freeSubdomain} subdomain suffix`
+        : `under .${matchedNs.suffix}`;
+      return {
+        points: cfg.economics.disposableDelegation,
+        evidence: `Every authoritative nameserver (${matchedNs.host}) sits ${why}, which carries throwaway registration economics`,
+        sourceUrl: sourceUrlFor(facts, 'dns'),
       };
     },
   },
