@@ -54,6 +54,11 @@ import { classifyDkimProvider } from '../data/dns-services';
  */
 const DKIM_SELECTORS = ['default', 'google', 's1', 'dkim', 'mail', 'selector1'];
 
+/** Extracts the apex SPF policy from already-fetched TXT records, with no network call. */
+export function findSpfRecord(apexTxt: readonly string[] | undefined): string | undefined {
+  return (apexTxt ?? []).find((record) => record.toLowerCase().startsWith('v=spf1'));
+}
+
 export async function collectMail(
   domain: string,
   dns: DnsFacts | undefined,
@@ -67,7 +72,7 @@ export async function collectMail(
     probeDkimSelectors(domain, per),
   ]);
 
-  const spf = apexTxt.find((record) => record.toLowerCase().startsWith('v=spf1'));
+  const spf = findSpfRecord(apexTxt);
   const dmarc = dmarcRecords.find((record) => record.toLowerCase().startsWith('v=dmarc1'));
 
   const spfIncludes = spf

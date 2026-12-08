@@ -1,5 +1,6 @@
 import { ageDays, type DomainFacts } from '../facts';
 import { presenceRequirementFor } from '../data/presence-required-suffixes';
+import type { ScoringAxis } from './registry';
 import type { ScoringConfig } from './weights';
 import type { SignalResult } from './signals';
 
@@ -21,6 +22,7 @@ export type CombinationMode = 'bonus' | 'discount' | 'override';
 export type CombinationDefinition = {
   id: string;
   mode: CombinationMode;
+  axis: ScoringAxis;
   label: string;
   rationale: string;
   /** Signal ids that must all have fired for this combination to apply. */
@@ -46,6 +48,7 @@ export type CombinationDefinition = {
 export type CombinationResult = {
   id: string;
   mode: CombinationMode;
+  axis: ScoringAxis;
   label: string;
   rationale: string;
   points: number;
@@ -124,6 +127,7 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
   {
     id: 'combo.farm_profile',
     mode: 'bonus',
+    axis: 'capability',
     label: 'Farm profile: cheap disposable suffix, first term, mail configured, no website',
     rationale:
       'Each part of this has an innocent explanation on its own. A new cheap domain may be a startup, and a domain that only handles mail is a legitimate setup. Together they describe a domain whose sole function is receiving mail at throwaway cost, which is the account-farm profile exactly.',
@@ -157,6 +161,7 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
   {
     id: 'combo.free_routing_young_no_site',
     mode: 'bonus',
+    axis: 'capability',
     label: 'Free unlimited-alias routing on a young domain with no website',
     rationale:
       'Free routing alone is common among hobbyists, which is why it is only a moderate penalty by itself. On a domain a few weeks old with nothing served on it, the hobbyist explanation is gone and what remains is unlimited disposable addressing bought for nothing.',
@@ -192,6 +197,7 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
   {
     id: 'combo.registrar_default_profile',
     mode: 'bonus',
+    axis: 'capability',
     label: 'Young mail-only domain left on registrar defaults',
     rationale:
       'Default nameservers are common and harmless alone. When the same registrar also supplies catch-all forwarding, the domain is young, and no site was configured, the untouched template describes a mailbox-only registration requiring almost no effort.',
@@ -213,6 +219,7 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
   {
     id: 'combo.inbound_without_outbound',
     mode: 'bonus',
+    axis: 'capability',
     label: 'Unlimited inbound aliasing with no sending identity at all',
     rationale:
       'This uses absence without breaking the rule that missing DMARC is never penalised alone. The signal is the pairing: someone who configured unlimited inbound aliasing but invested nothing in being able to send is set up to receive verification messages and nothing else.',
@@ -234,6 +241,7 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
   {
     id: 'combo.parked_with_mx',
     mode: 'bonus',
+    axis: 'capability',
     label: 'Parked page but mail is configured',
     rationale:
       'Parking a domain normally means nothing is running on it, mail included. A parked page with working mail describes a name whose only live function is its mailbox.',
@@ -261,6 +269,7 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
   {
     id: 'combo.conclusive_legitimacy',
     mode: 'override',
+    axis: 'establishment',
     label: 'Conclusively established: accredited suffix, real age and paid mail',
     rationale:
       'No plausible account-farm domain holds an accredited suffix, several years of history and a paid per-seat mail tenancy at the same time. Positive overrides exist to keep false-positive pressure off established organisations, which is the failure mode that costs a consumer real users.',
@@ -299,6 +308,7 @@ export const COMBINATIONS: readonly CombinationDefinition[] = [
   {
     id: 'combo.correlated_absence',
     mode: 'discount',
+    axis: 'establishment',
     label: 'Missing mail hygiene records measure one underlying fact',
     rationale:
       'Absent DMARC, absent DNSSEC and absent vendor verification records are three measurements of a single latent factor: an operator who never got round to any of it. That describes most legitimate small businesses, so none of the three is charged at all rather than being allowed to accumulate into a verdict. This group used to be discounted instead; it needs no discount now that its members score nothing, and it is still reported so the conjunction is visibly noticed rather than silently passed over.',
@@ -348,6 +358,7 @@ export function evaluateCombinations(
     results.push({
       id: combination.id,
       mode: combination.mode,
+      axis: combination.axis,
       label: combination.label,
       rationale: combination.rationale,
       points: awarded.points,

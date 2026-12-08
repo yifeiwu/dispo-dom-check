@@ -2,7 +2,9 @@ import { createConnection } from 'node:net';
 import { BUDGET } from '../budget';
 import { RateLimitedError, TimeoutError, UnsupportedError } from '../errors';
 import { currentDeadline } from '../deadline';
+import { safeLookup } from '../ip-safety';
 import { capture } from '../record';
+import { activeTransport } from '../transport';
 import { findWhoisServer } from '../data/whois-servers';
 import { buildRegistrationFacts } from './registration';
 import type { RegistrationFacts } from '../facts';
@@ -50,6 +52,9 @@ const WHOIS_PORT = 43;
  * stored run silently lost the age signal for every ccTLD in it the moment the parser changed.
  */
 async function query(server: string, term: string, timeoutMs: number): Promise<string> {
+  const injected = activeTransport();
+  if (injected) return injected.whois(server, term, timeoutMs);
+
   return capture(
     { call: 'whois', url: `whois://${server}/${term}` },
     { encode: (body) => ({ body }), decode: (exchange) => exchange.body ?? '' },
@@ -70,7 +75,15 @@ async function query(server: string, term: string, timeoutMs: number): Promise<s
           return;
         }
 
-        const socket = createConnection({ host: server, port: WHOIS_PORT });
+        const socket = createConnection({
+          host: server,
+          port: WHOIS_PORT,
+          lookup: safeLookup as unknown as Parameters<typeof createConnection>[0] extends {
+            lookup?: infer L;
+          }
+            ? L
+            : never,
+        });
 
         const release = () => deadline?.removeEventListener('abort', abandon);
 

@@ -233,9 +233,9 @@ describe('per-source progress', () => {
     expect(result.score.legitimacy).toBeGreaterThanOrEqual(0);
   });
 
-  it('reports the second wave as it settles rather than all at once', async () => {
-    // The wave is only recorded once `Promise.allSettled` resolves, so a naive hook reports its four
-    // sources together at the end. Delaying one of them proves the events follow the collectors.
+  it('reports sources as each settles rather than waiting for wave barriers', async () => {
+    // Under the collector DAG, root sources (`pricing`) and fast dependents (`whois`, `signup`) settle
+    // immediately without waiting for unrelated slow sources (`mail`).
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
 
@@ -246,8 +246,10 @@ describe('per-source progress', () => {
         return json({ events: [] });
       }
       if (url.includes('dns.google') || url.includes('cloudflare-dns')) {
-        // Mail is the second wave's only remaining network user once DNS has answered nothing.
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        // Delay DMARC/DKIM lookups used by `mail` while letting apex DNS finish quickly.
+        if (url.includes('_dmarc.') || url.includes('_domainkey.')) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+        }
         return json({ Status: 0, Answer: [] });
       }
       return new Response('<html></html>', { status: 200 });
@@ -258,11 +260,12 @@ describe('per-source progress', () => {
       onSource: (status) => order.push(status.source),
     });
 
-    // Pricing reads a committed snapshot and whois is skipped, so both settle immediately; mail waits on
-    // the delayed resolver. If events were emitted at the wave boundary all three would share a position.
+    // Pricing reads a committed snapshot, whois is skipped once RDAP answers, and signup no longer
+    // waits on mail; all three settle well before delayed mail finishes.
     expect(order.indexOf('pricing')).toBeLessThan(order.indexOf('mail'));
     expect(order.indexOf('whois')).toBeLessThan(order.indexOf('mail'));
-    expect(order[order.length - 1]).toBe('signup');
+    expect(order.indexOf('signup')).toBeLessThan(order.indexOf('mail'));
+    expect(order[order.length - 1]).toBe('mail');
   });
 });
 

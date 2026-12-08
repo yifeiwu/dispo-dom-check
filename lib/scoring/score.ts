@@ -1,56 +1,49 @@
 import { ageDays, firstSeen, type DomainFacts } from '../facts';
-import { SIGNALS, type SignalResult } from './signals';
+import { SIGNAL_BY_ID, SIGNALS, type SignalResult } from './signals';
 import { observe, type ObservationResult } from './observations';
 import { evaluateCombinations, type CombinationResult } from './combinations';
+import { resolveScoringConfig, type PolicyName } from './policies';
 import { clamp, DEFAULT_CONFIG, type Dimension, type ScoringConfig, type Verdict } from './weights';
 import { verdictFor } from './verdict';
 import { narrate } from './narrative';
 
 /**
- * Scoring is a pure function of facts plus config, with no I/O.
+ * Scoring is a pure function of facts plus config (or policy), with no I/O.
  *
- * That is the property that makes the scheme tunable: a fixture is a stored facts snapshot, so any
- * weight change can be re-tested offline with no network and no risk of a source having changed
- * underneath the test.
+ * Evaluation order is fixed and documented: signals, then combinations (discounts, bonuses, overrides),
+ * then per-dimension clamps, then hard caps/floors, then bands.
  *
- * Evaluation order is fixed and documented, because the result depends on it: signals, then discounts,
- * then bonuses, then overrides, then per-dimension clamps, then bands.
+ * Alongside the composite `legitimacy` score (0-100), every result also reports the two orthogonal
+ * axes the model reasons over:
+ * - `axes.establishment` (0-100): real-world history, paid infrastructure, site and DNS effort,
+ *   computed *before* disposable caps so an established throwaway-mail service is not confused with a
+ *   brand-new startup.
+ * - `axes.disposability` (0-100): evidence of disposable or unlimited-alias mailbox capability
+ *   (`none`, `low`, `elevated`, `conclusive`).
  */
 
 /**
- * The signals that establish disposable addressing conclusively enough to cap the verdict.
+ * Whether anything established disposable addressing conclusively, which caps the verdict and sets
+ * `axes.disposabilityLevel = 'conclusive'`.
  *
- * Membership is the narrow question of whether a *legitimate* domain could produce the observation, not
- * of how negative the signal is. Each of these identifies a throwaway-inbox service either by its own
- * infrastructure, by a token it had to publish, by a third party's verdict, or by the service naming
- * itself in its page title. None of them has a benign reading.
- *
- * `signup.free_routing`, `signup.forwarder`, `signup.wildcard_mx` and `signup.ambiguous_routing` are
- * excluded, and the reason is the whole of the distinction: all four fire on ordinary small domains.
- * Free routing is how a great many one-person businesses receive mail, and alias forwarding is a
- * legitimate privacy practice this model's stated policy is to flag rather than condemn. Capping on
- * them would make that policy false in code. See `overrides.disposableCap` in `weights.ts`.
- */
-const DISPOSITIVE_DISPOSABLE: ReadonlySet<string> = new Set([
-  'signup.temp_mail',
-  'signup.temp_mail_endpoint',
-  'signup.disposable_token',
-  'signup.disposable_declared',
-]);
-
-/**
- * Whether anything established disposable addressing conclusively, which caps the verdict.
- *
- * `signup.checkmail` is read from the fact rather than from the set above, and the distinction is not
- * cosmetic: that one signal covers the vendor's whole answer, returning a *credit* where the vendor
- * knows nothing against the domain. Keying the cap on the signal having fired would therefore cap every
- * domain Check-Mail cleared, which is the exact inversion of what it is for. Only the disposable
- * verdict counts.
+ * Dispositive membership is declared directly on each signal definition (`dispositiveDisposable: true`)
+ * rather than duplicated in a separate string list. `signup.checkmail` is checked via the fact because
+ * that signal also fires as a +1 credit on a clean vendor reply.
  */
 function dispositivelyDisposable(facts: DomainFacts, signals: SignalResult[]): boolean {
   if (facts.checkmail?.disposable) return true;
-  return signals.some((signal) => DISPOSITIVE_DISPOSABLE.has(signal.id));
+  return signals.some((signal) => SIGNAL_BY_ID.get(signal.id)?.dispositiveDisposable === true);
 }
+
+export type DisposabilityLevel = 'none' | 'low' | 'elevated' | 'conclusive';
+
+export type AxisScores = {
+  /** 0-100 evidence of real-world operation and investment, before disposable overrides. */
+  establishment: number;
+  /** 0-100 evidence of disposable or unlimited-alias mailbox capability. */
+  disposability: number;
+  disposabilityLevel: DisposabilityLevel;
+};
 
 export type ReasonFlag =
   | 'disposable'
@@ -86,9 +79,11 @@ export type DimensionSubtotal = {
 
 export type ScoreResult = {
   modelVersion: string;
+  policy?: PolicyName;
   legitimacy: number;
   risk: number;
   confidence: number;
+  axes: AxisScores;
   verdict: Verdict;
   flags: ReasonFlag[];
   narrative: string;
@@ -105,14 +100,15 @@ export type ScoreResult = {
 /**
  * `exclude` suppresses named signals as if they had not applied, which is how the audit measures what a
  * signal is worth: a signal is only justified if removing it makes the model measurably worse. Removal
- * propagates through the combinations, since those key off which signals fired. Nothing in the shipping
- * path passes it.
+ * propagates through the combinations, since those key off which signals fired.
  */
 export function score(
   facts: DomainFacts,
-  cfg: ScoringConfig = DEFAULT_CONFIG,
+  cfgOrPolicy: ScoringConfig | PolicyName = DEFAULT_CONFIG,
   exclude?: ReadonlySet<string>,
 ): ScoreResult {
+  const { policy, config: cfg } = resolveScoringConfig(cfgOrPolicy);
+
   // 1. Signals.
   const signals: SignalResult[] = [];
   const inapplicable: InapplicableSignal[] = [];
@@ -130,6 +126,7 @@ export function score(
     signals.push({
       id: definition.id,
       dimension: definition.dimension,
+      axis: definition.axis,
       label: definition.label,
       rationale: definition.rationale,
       points: outcome.points,
@@ -141,9 +138,7 @@ export function score(
   // 2-4. Discounts, bonuses and overrides, all produced by one pass so their interaction is visible.
   const combos = evaluateCombinations(facts, signals, cfg, exclude);
 
-  // 5. Per-dimension summation and clamping. Signals contribute their own points and nothing rescales
-  // them: the one combination that used to, the correlated-absence group, now protects its domains by
-  // its members scoring zero rather than by discounting them. See `lib/scoring/weights.ts`.
+  // 5. Per-dimension summation and clamping.
   const dimensions: DimensionSubtotal[] = [];
   const dimensionKeys = Object.keys(cfg.clamps) as Dimension[];
 
@@ -166,8 +161,7 @@ export function score(
 
   const dimensionTotal = dimensions.reduce((total, entry) => total + entry.clamped, 0);
 
-  // Combination points sit outside the dimension clamps by design, since a conjunction is about the
-  // interaction rather than about any one dimension, but they carry their own total cap.
+  // Combination points sit outside the dimension clamps by design, bounded by their own total cap.
   const comboTotal = clamp(
     combos.results.reduce((total, entry) => total + entry.points, 0),
     -cfg.combinations.totalCap,
@@ -179,10 +173,12 @@ export function score(
   // 6. Overrides that bound the result, applied last so nothing can climb back past them.
   const statuses = facts.registration?.statuses ?? [];
   const onHold = statuses.some((status) => status === 'serverhold' || status === 'clienthold');
+  const isDispositive = dispositivelyDisposable(facts, signals);
+
   if (onHold) {
     legitimacy = Math.min(legitimacy, cfg.overrides.registryHoldCap);
   }
-  if (dispositivelyDisposable(facts, signals)) {
+  if (isDispositive) {
     legitimacy = Math.min(legitimacy, cfg.overrides.disposableCap);
   }
   if (combos.floor !== undefined) {
@@ -191,17 +187,20 @@ export function score(
 
   legitimacy = Math.round(clamp(legitimacy, 0, 100));
 
+  const axes = computeAxes(signals, combos.results, combos.floor, onHold, isDispositive, cfg);
   const confidence = computeConfidence(facts, cfg);
   const age = ageDays(facts);
   const seen = firstSeen(facts);
 
   const result: ScoreResult = {
     modelVersion: cfg.modelVersion,
+    ...(policy ? { policy } : {}),
     legitimacy,
     risk: 100 - legitimacy,
     confidence,
+    axes,
     verdict: verdictFor(legitimacy, confidence, cfg, isSharedMailProvider(facts)),
-    flags: deriveFlags(facts, signals, combos.results, age),
+    flags: deriveFlags(facts, signals, combos.results, age, isDispositive),
     narrative: '',
     dimensions,
     signals,
@@ -217,10 +216,74 @@ export function score(
 }
 
 /**
+ * Separates the two orthogonal questions the additive composite combines:
+ * - `establishment`: how much real-world operation and investment is observed (neutral 50 baseline,
+ *   establishment signals clamped per dimension, plus registry hold cap and positive legitimacy floor).
+ * - `disposability`: how strongly disposable / unlimited-alias capability is established (0-100).
+ */
+function computeAxes(
+  signals: SignalResult[],
+  combinations: CombinationResult[],
+  floor: number | undefined,
+  onHold: boolean,
+  isDispositive: boolean,
+  cfg: ScoringConfig,
+): AxisScores {
+  const dimensionKeys = Object.keys(cfg.clamps) as Dimension[];
+  let establishmentDelta = 0;
+
+  for (const dimension of dimensionKeys) {
+    const raw = signals
+      .filter((signal) => signal.dimension === dimension && signal.axis === 'establishment')
+      .reduce((total, signal) => total + signal.points, 0);
+    const limits = cfg.clamps[dimension];
+    establishmentDelta += clamp(raw, limits.min, limits.max);
+  }
+
+  const establishmentCombos = clamp(
+    combinations
+      .filter((combo) => combo.axis === 'establishment')
+      .reduce((total, combo) => total + combo.points, 0),
+    -cfg.combinations.totalCap,
+    cfg.combinations.totalCap,
+  );
+
+  let establishment = cfg.neutralBase + establishmentDelta + establishmentCombos;
+  if (onHold) establishment = Math.min(establishment, cfg.overrides.registryHoldCap);
+  if (floor !== undefined) establishment = Math.max(establishment, floor);
+  establishment = Math.round(clamp(establishment, 0, 100));
+
+  if (isDispositive) {
+    return {
+      establishment,
+      disposability: 100,
+      disposabilityLevel: 'conclusive',
+    };
+  }
+
+  const capabilitySignalPenalty = signals
+    .filter((signal) => signal.axis === 'capability' && signal.points < 0)
+    .reduce((total, signal) => total + Math.abs(signal.points), 0);
+  const capabilityComboPenalty = combinations
+    .filter((combo) => combo.axis === 'capability' && combo.points < 0)
+    .reduce((total, combo) => total + Math.abs(combo.points), 0);
+
+  const anchor = Math.max(1, Math.abs(cfg.signup.tempMail));
+  const rawDisposability = Math.round(((capabilitySignalPenalty + capabilityComboPenalty) / anchor) * 100);
+  const disposability = Math.min(95, Math.max(0, rawDisposability));
+
+  const disposabilityLevel: DisposabilityLevel =
+    disposability >= 30 ? 'elevated' : disposability > 0 ? 'low' : 'none';
+
+  return {
+    establishment,
+    disposability,
+    disposabilityLevel,
+  };
+}
+
+/**
  * Confidence is coverage: the weighted share of dimension groups that actually returned data.
- *
- * This is what lets the model say "insufficient evidence" instead of accusing a domain when the sources
- * simply did not answer. Missing data can only ever reduce confidence and never move the score.
  */
 function computeConfidence(facts: DomainFacts, cfg: ScoringConfig): number {
   const weights = cfg.confidence.weights;
@@ -230,12 +293,7 @@ function computeConfidence(facts: DomainFacts, cfg: ScoringConfig): number {
   const groups: { weight: number; present: boolean; applicable: boolean }[] = [
     {
       weight: weights.registration,
-      // Coverage is the creation date specifically, not the record. Several registries answer in full
-      // over WHOIS while publishing no registration date at all, and counting those as covered would
-      // report confidence in an age the model does not have.
       present: Boolean(facts.registration?.creation),
-      // Registration data is genuinely inapplicable for a platform-issued name, so its absence should
-      // not be counted against confidence.
       applicable: !facts.meta.providerSuffix,
     },
     { weight: weights.dnsAndMail, present: Boolean(facts.dns), applicable: true },
@@ -246,17 +304,6 @@ function computeConfidence(facts: DomainFacts, cfg: ScoringConfig): number {
       present: Boolean(facts.pricing && !facts.pricing.unpriced),
       applicable: !facts.meta.providerSuffix,
     },
-    /*
-     * The reputation source is deliberately absent from this list, and its omission is not an
-     * oversight to be corrected.
-     *
-     * Confidence is coverage of the evidence the verdict rests on, and this source is metered: it can
-     * go dark partway through a month with every other upstream healthy. Given a weight, an exhausted
-     * allowance would drag every domain analysed afterwards toward `insufficient_evidence` — turning a
-     * billing event into a verdict about domains it says nothing about. It can only ever add a
-     * penalty or a single point, so the score already reflects exactly what it did or did not
-     * contribute, and its status is rendered in the source panel regardless.
-     */
   ];
 
   for (const group of groups) {
@@ -277,19 +324,6 @@ function computeConfidence(facts: DomainFacts, cfg: ScoringConfig): number {
   return Math.round(clamp(confidence, 0, 100));
 }
 
-/**
- * Whether this domain is itself a shared mail provider rather than one organisation's name.
- *
- * The one predicate behind the `out_of_scope` verdict, kept here rather than inside `verdictFor` so
- * that the band function stays a pure function of two numbers and a config. `verdictFor` carries the
- * reasoning for why the verdict exists; this carries what satisfies it.
- *
- * It reads the signup class directly, which is the whole of the test: `collectSignup` sets
- * `consumer_infrastructure` when the mail exchangers belong to a large free provider's own inbound
- * infrastructure, and nothing else produces that class. Until now nothing read it either, so the class
- * existed only as a side effect of being checked before the paid table — which stopped a provider's
- * vanity domain from scoring as a paying business tenant, and then went no further.
- */
 function isSharedMailProvider(facts: DomainFacts): boolean {
   return facts.signup?.class === 'consumer_infrastructure';
 }
@@ -299,19 +333,15 @@ function deriveFlags(
   signals: SignalResult[],
   combinations: CombinationResult[],
   age: number | null,
+  isDispositive: boolean,
 ): ReasonFlag[] {
   const flags = new Set<ReasonFlag>();
   const fired = new Set(signals.map((signal) => signal.id));
 
-  // Either route to the same conclusion raises the same flag. A -40 penalty rendered without the pill
-  // that names it would leave a consumer filtering on flags unable to see the reason for the score.
-  if (dispositivelyDisposable(facts, signals)) {
+  if (isDispositive) {
     flags.add('disposable');
   }
   if (facts.signup?.class === 'forwarder' || facts.meta.relayDomain) flags.add('forwarder');
-  // A wildcard MX is the capability this flag names, stated more directly than either routing class
-  // states it: the zone answers for addresses nobody has created yet. All three routes raise the one
-  // flag, so they are tested together rather than in two statements that happened to be written apart.
   if (
     facts.signup?.class === 'free_routing' ||
     facts.signup?.class === 'ambiguous_routing' ||

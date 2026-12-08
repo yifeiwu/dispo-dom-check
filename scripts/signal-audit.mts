@@ -32,9 +32,9 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CACHE_DIR } from './raw-store.mts';
 import { score } from '../lib/scoring/score';
-import { SIGNALS } from '../lib/scoring/signals';
+import { SIGNAL_SOURCES, SIGNALS } from '../lib/scoring/signals';
 import { COMBINATIONS } from '../lib/scoring/combinations';
-import { DEFAULT_CONFIG, type ScoringConfig } from '../lib/scoring/weights';
+import { DEFAULT_CONFIG } from '../lib/scoring/weights';
 import { arg, flag } from './cli.mts';
 import {
   BENCHMARK_DIR,
@@ -258,62 +258,6 @@ cached.forEach((entry, position) => {
   }
 });
 
-/**
- * Which collector each signal reads from, so a signal starved of data is never mistaken for a signal
- * that had data and found nothing. Those are opposite conclusions: one is a sourcing problem, the other
- * says the heuristic is wrong.
- */
-const SIGNAL_SOURCES: Record<string, string[]> = {
-  'signup.temp_mail': ['signup'],
-  'signup.temp_mail_endpoint': ['signup'],
-  'signup.wildcard_mx': ['signup'],
-  /*
-   * Read out of the apex TXT set, which the DNS collector fetches and the mail collector matches
-   * against, so a DNS failure and a mail failure both starve it.
-   */
-  'signup.disposable_token': ['dns', 'mail'],
-  // The only disposable detector fed by the site probe rather than the mail configuration, so it is the
-  // one that starves when a domain serves no page rather than when DNS fails.
-  'signup.disposable_declared': ['site'],
-  'signup.free_routing': ['signup'],
-  // Reads `facts.signup.class` like the three entries around it. Added late: the signal shipped without
-  // a mapping, and since the guard below is fatal rather than advisory, the audit refused to run at all.
-  'signup.ambiguous_routing': ['signup'],
-  'signup.forwarder': ['signup'],
-  'signup.paid_tenant': ['signup'],
-  /*
-   * Never collected, so this reports `KEEP no data, source never answered` and every rate against it
-   * reads zero. That is the correct answer rather than a gap to be filled: the source is metered at a
-   * thousand lookups a month against a holdout of several thousand domains, so `lib/analyze.ts`
-   * excludes it from any recorded or replayed run. Measuring it would cost more than the subscription
-   * and produce a column that was mostly rate-limit failures.
-   */
-  'signup.checkmail': ['checkmail'],
-  'economics.first_year_price': ['pricing'],
-  'economics.renewal_ratio': ['pricing', 'rdap', 'whois'],
-  'economics.disposable_delegation': ['dns', 'rdap', 'whois', 'pricing'],
-  'age.first_seen': ['rdap', 'whois'],
-  'age.single_year_term': ['rdap', 'whois'],
-  'age.expiring_unrenewed': ['rdap', 'whois'],
-  'age.registry_hold': ['rdap', 'whois'],
-  'age.pending_delete': ['rdap', 'whois'],
-  'mail.commercial_rua': ['mail'],
-  'mail.bimi': ['mail'],
-  'mail.spf_permit_all': ['mail'],
-  'mail.no_spf_with_site': ['mail', 'site'],
-  'mail.receive_only_spf': ['dns', 'mail', 'site'],
-  'configuration.record_breadth': ['dns'],
-  'configuration.title_matches_domain': ['site'],
-  'configuration.unbacked_in_zone_ns': ['dns', 'rdap', 'whois'],
-  'site.substantive_content': ['site'],
-  'site.parked': ['site'],
-  // Both halves of the confirmation: the served response, and the addresses it is checked against.
-  'site.hosted_platform': ['site', 'dns'],
-  'site.no_address_when_young': ['dns', 'rdap', 'whois'],
-  'name.template_digits': [],
-  'name.vetted_suffix': [],
-};
-
 const sourceOk = new Map<string, number>();
 for (const entry of cached) {
   for (const source of entry.facts.sources) {
@@ -325,18 +269,6 @@ function availability(id: string): number {
   const sources = SIGNAL_SOURCES[id] ?? [];
   if (sources.length === 0) return 1;
   return Math.max(...sources.map((source) => (sourceOk.get(source) ?? 0) / cached.length));
-}
-
-/**
- * Every signal must be listed, including with an empty array for the ones computed locally. A signal
- * missing from the map silently reports full data availability, which is the one reading that turns
- * "this source never answered" into "this heuristic found nothing" — the exact confusion the map exists
- * to prevent.
- */
-const unmapped = SIGNALS.filter((definition) => !(definition.id in SIGNAL_SOURCES)).map((d) => d.id);
-if (unmapped.length > 0) {
-  console.error(`SIGNAL_SOURCES is missing ${unmapped.join(', ')}. Add them before trusting the data column.`);
-  process.exit(1);
 }
 
 /**
@@ -706,8 +638,7 @@ for (const knob of KNOBS) {
   const falseNegativeFor = new Map<number, Uint8Array>();
 
   for (const value of values) {
-    const cfg = structuredClone(DEFAULT_CONFIG) as ScoringConfig;
-    knob.apply(cfg, value);
+    const cfg = knob.apply(DEFAULT_CONFIG, value);
     const scores = new Int32Array(cached.length);
     const falsePositive = new Uint8Array(cached.length);
     const falseNegative = new Uint8Array(cached.length);

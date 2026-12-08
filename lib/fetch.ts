@@ -3,20 +3,22 @@ import { BlockedHostError, HttpError, RateLimitedError, TimeoutError } from './e
 import { isIpLiteral, isReservedName } from './domain-syntax';
 import { currentDeadline } from './deadline';
 import { capture } from './record';
+import { pinnedHttpRequest, type PinnedHttpResponse } from './pinned-http';
+import { safeLookup, type SafeLookupFn } from './ip-safety';
+import { activeTransport } from './transport';
 
 /**
- * Every outbound request goes through here so that timeouts, body caps, redirect handling, the
- * User-Agent and 429 handling are uniform. Bodies are read through a capped reader rather than
- * `.text()` because a hostile or misconfigured host can otherwise stream until the function dies, and
- * redirects are followed here rather than by the runtime so that the hop limit and the boundary's host
- * rules apply to the whole chain instead of only its first request.
+ * Every outbound HTTP request goes through here so that timeouts, body caps, redirect handling, SSRF
+ * protection, the User-Agent and 429 handling are uniform.
  *
- * Being the only HTTP exit to the network, this is also where responses are recorded for replay. `capture`
- * is a passthrough unless a caller has opened a recording context, so the request path is unaffected. The
- * port-43 WHOIS query is the one call that does not pass through here, and records itself the same way.
+ * On live requests, outbound sockets pass through `pinnedHttpRequest` + `safeLookup`, which validates
+ * every resolved IPv4/IPv6 address before connecting and pins the validated IP onto the socket —
+ * closing both private-IP resolution and DNS rebinding. When an explicit `Transport` is active (via
+ * `analyze(input, { transport })`), requests route directly to it; when `globalThis.fetch` has been
+ * stubbed in unit tests, requests use the stub so existing network doubles work seamlessly.
  */
 
-type FetchOptions = {
+export type FetchOptions = {
   timeoutMs?: number;
   headers?: Record<string, string>;
   /** Follow redirects. The site probe wants this; API calls generally do not. */
@@ -26,7 +28,12 @@ type FetchOptions = {
   method?: string;
   /** Request body, sent verbatim. The caller supplies its own `content-type`. */
   body?: string;
+  /** Optional custom lookup hook for SSRF-pinned requests (defaults to `safeLookup`). */
+  lookup?: SafeLookupFn;
 };
+
+/** Captured at module load so live traffic uses SSRF-pinned sockets while test stubs keep working. */
+const NATIVE_FETCH = globalThis.fetch;
 
 /** Retry once on a 429 that advertises a short `Retry-After`, otherwise degrade immediately. */
 const MAX_RETRY_AFTER_MS = 1_500;
@@ -43,7 +50,7 @@ function parseRetryAfter(header: string | null): number | undefined {
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
 }
 
-async function readCapped(response: Response, maxBytes: number): Promise<string> {
+async function readWebCapped(response: Response, maxBytes: number): Promise<string> {
   if (!response.body) return '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -74,16 +81,42 @@ async function once(
   options: FetchOptions,
   redirect: RequestRedirect,
   signal: AbortSignal,
-): Promise<Response> {
+): Promise<PinnedHttpResponse> {
   const timeoutMs = options.timeoutMs ?? BUDGET.perSourceMs;
+
+  // Use SSRF-pinned Node HTTP/HTTPS on live traffic (or whenever a caller explicitly injects a lookup
+  // hook). Fall back to `globalThis.fetch` only when tests have stubbed `globalThis.fetch` directly.
+  const usePinned = Boolean(options.lookup) || globalThis.fetch === NATIVE_FETCH;
+
+  if (usePinned) {
+    return pinnedHttpRequest(url, {
+      method: options.method,
+      headers: options.headers,
+      body: options.body,
+      timeoutMs,
+      maxBytes: options.maxBytes,
+      signal,
+      lookup: options.lookup ?? safeLookup,
+    });
+  }
+
   try {
-    return await fetch(url, {
+    const response = await globalThis.fetch(url, {
       signal,
       redirect,
       method: options.method,
       body: options.body,
       headers: { 'user-agent': USER_AGENT, ...options.headers },
     });
+    return {
+      status: response.status,
+      ok: response.ok,
+      headers: response.headers,
+      readBody: (limit = options.maxBytes ?? BUDGET.maxBodyBytes) => readWebCapped(response, limit),
+      discard: () => {
+        void response.body?.cancel().catch(() => undefined);
+      },
+    };
   } catch (error) {
     // An abort raises a `DOMException`, which would otherwise be classified as a generic failure and
     // reported to the user as the source being broken rather than slow. The distinction matters: one is
@@ -105,9 +138,6 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
  * the analysis has stopped waiting for it. Composed rather than chosen between, because the shorter of
  * the two is not knowable in advance: a source started early is bounded by its own deadline, and one
  * started late by what is left of the analysis.
- *
- * Absent outside an analysis, which is the case for the refresh scripts and most of the test suite, and
- * the per-source deadline stands alone there.
  */
 function boundedByAnalysis(own: AbortSignal): AbortSignal {
   const analysis = currentDeadline();
@@ -115,21 +145,10 @@ function boundedByAnalysis(own: AbortSignal): AbortSignal {
 }
 
 /**
- * Why this URL will not be requested, or `null` if it may be.
+ * Why this URL will not be requested based on syntax alone, or `null` if it passes string validation.
  *
- * `normaliseInput` rejects address literals and reserved names before anything is probed, but that
- * decision covers only the host the caller submitted. Every other URL in the system is a host chosen by
- * the domain under analysis — a redirect target, or the certificate a BIMI record names — so without
- * the same test the gate holds for exactly one request: a name answering `302 http://169.254.169.254/`
- * would be fetched, read, and reported back with its status, size and title attached to the result.
- *
- * Returns a reason rather than a boolean because one of the two callers has to explain itself. A
- * refused hop has a response already in hand to report; a refused initial URL has nothing, and "the
- * source was unavailable" would describe an upstream fault rather than our own decision.
- *
- * Known limit: a public name that resolves to a private address still passes. Catching that needs the
- * probe to resolve the name and pin the address it connects to, rather than test the string, which is a
- * larger change than this guard and is not attempted here.
+ * Resolved IP addresses are checked separately inside `safeLookup` at socket-connect time so public
+ * hostnames resolving to private, loopback or link-local addresses are also refused.
  */
 function refusalReason(target: URL): string | null {
   if (target.protocol !== 'https:' && target.protocol !== 'http:') {
@@ -144,27 +163,14 @@ function refusalReason(target: URL): string | null {
 /**
  * One request and its redirect chain, followed under our own rules rather than the runtime's.
  *
- * Handing `redirect: 'follow'` to the platform caps the chain at twenty hops and revalidates nothing in
- * between, so `BUDGET.maxRedirects` described a limit that was never applied. Following the chain here
- * applies it, and gives every hop the same test the submitted host received.
- *
- * The whole chain shares one `AbortSignal`, so the deadline still bounds the request rather than each
- * hop within it. Given a signal per hop, a five-hop redirect would cost six times its collector's budget.
- *
- * A refused or over-long chain returns the last response reached, which is the redirect itself. That is
- * the honest reading: the domain answered and pointed somewhere this probe will not go, so the site is
- * reachable but not substantive, and nothing about the target is read or reported.
- *
- * The initial URL faces the same test, and is the reason this guard is not only about redirects. Most
- * callers pass a URL this process composed, but not all of them: the BIMI collector fetches the
- * certificate a domain's own TXT record names, so a domain that publishes an enforcing DMARC policy —
- * which is also its own to publish — can name any address it likes and have it requested from here.
- * A refusal throws, because unlike a hop there is no response to hand back.
+ * Every hop receives both `refusalReason` (string/scheme check) and `safeLookup` (resolved-IP check),
+ * all under one shared `AbortSignal`. A refused or over-long hop returns the last response reached
+ * (the redirect itself), while a refused initial URL throws `BlockedHostError`.
  */
 async function request(
   url: string,
   options: FetchOptions,
-): Promise<{ response: Response; finalUrl: string }> {
+): Promise<{ response: PinnedHttpResponse; finalUrl: string }> {
   const mode = options.redirect ?? 'follow';
   const signal = boundedByAnalysis(AbortSignal.timeout(options.timeoutMs ?? BUDGET.perSourceMs));
 
@@ -196,16 +202,34 @@ async function request(
     }
     if (refusalReason(next)) break;
 
-    // The body of a redirect is never read, and leaving it open holds the connection for the rest of
-    // the chain.
-    await response.body?.cancel().catch(() => undefined);
+    // Discard the redirect response body so the previous connection does not stay open, while keeping
+    // its status and headers in case the next hop resolves to a blocked IP and must be refused.
+    const previousStatus = response.status;
+    const previousOk = response.ok;
+    const previousHeaders = response.headers;
+    response.discard();
 
-    current = next.toString();
-    response = await once(current, options, 'manual', signal);
+    const nextUrl = next.toString();
+    try {
+      response = await once(nextUrl, options, 'manual', signal);
+      current = nextUrl;
+    } catch (error) {
+      if (error instanceof BlockedHostError) {
+        return {
+          response: {
+            status: previousStatus,
+            ok: previousOk,
+            headers: previousHeaders,
+            readBody: async () => '',
+            discard: () => {},
+          },
+          finalUrl: current,
+        };
+      }
+      throw error;
+    }
   }
 
-  // Tracked here rather than read back from `response.url`, which the runtime only fills in for a chain
-  // it followed itself. Following it here would otherwise report every redirect as having stayed put.
   return { response, finalUrl: current };
 }
 
@@ -213,8 +237,7 @@ async function request(
  * The request properties that can change the response, and so have to identify it on replay.
  *
  * `method` and `requestBody` are here because the Check-Mail collector sends every domain to one
- * URL and distinguishes them only by the form body. Left out, every domain in a recording would
- * share a key and replay would answer all of them with whichever was captured first.
+ * URL and distinguishes them only by the form body.
  */
 function descriptorFor(call: 'fetchText' | 'probe', url: string, options: FetchOptions) {
   const headers = Object.fromEntries(
@@ -235,6 +258,9 @@ function descriptorFor(call: 'fetchText' | 'probe', url: string, options: FetchO
  * A 429 or 403 becomes `RateLimitedError`; any other non-2xx becomes `HttpError`.
  */
 export async function fetchText(url: string, options: FetchOptions = {}): Promise<string> {
+  const injected = activeTransport();
+  if (injected) return injected.fetchText(url, options);
+
   return capture(
     descriptorFor('fetchText', url, options),
     { encode: (body) => ({ body }), decode: (exchange) => exchange.body ?? '' },
@@ -243,20 +269,23 @@ export async function fetchText(url: string, options: FetchOptions = {}): Promis
 
       if (response.status === 429) {
         const retryAfter = parseRetryAfter(response.headers.get('retry-after'));
+        response.discard();
         if (retryAfter !== undefined && retryAfter <= MAX_RETRY_AFTER_MS) {
           await new Promise((resolve) => setTimeout(resolve, jitter(retryAfter)));
           ({ response } = await request(url, options));
         }
         if (response.status === 429) {
+          response.discard();
           throw new RateLimitedError(`Rate limited by ${new URL(url).host}`, retryAfter);
         }
       }
 
       if (!response.ok) {
+        response.discard();
         throw new HttpError(response.status, url);
       }
 
-      return readCapped(response, options.maxBytes ?? BUDGET.maxBodyBytes);
+      return response.readBody(options.maxBytes ?? BUDGET.maxBodyBytes);
     },
   );
 }
@@ -281,6 +310,9 @@ export type ProbeResult = {
 };
 
 export async function probe(url: string, options: FetchOptions = {}): Promise<ProbeResult> {
+  const injected = activeTransport();
+  if (injected) return injected.probe(url, options);
+
   return capture(
     descriptorFor('probe', url, options),
     {
@@ -302,7 +334,7 @@ export async function probe(url: string, options: FetchOptions = {}): Promise<Pr
       return {
         status: response.status,
         finalUrl,
-        body: await readCapped(response, options.maxBytes ?? BUDGET.maxBodyBytes),
+        body: await response.readBody(options.maxBytes ?? BUDGET.maxBodyBytes),
         headers: response.headers,
       };
     },

@@ -103,7 +103,7 @@ const { storage, sharedExchanges } = registry;
  * Both sides default `method` and `requestBody` identically, so a transcript recorded before those
  * fields existed still keys to exactly the string a GET produces today.
  */
-function keyOf(descriptor: Descriptor): string {
+export function exchangeKey(descriptor: Descriptor): string {
   return [
     descriptor.call,
     descriptor.method ?? 'GET',
@@ -122,7 +122,7 @@ export class TranscriptMissError extends Error {
   }
 }
 
-function toRecordedError(error: unknown): RecordedError {
+export function toRecordedError(error: unknown): RecordedError {
   if (error instanceof TimeoutError) {
     const timeoutMs = Number(error.message.match(/exceeded (\d+)ms/)?.[1]);
     return { kind: 'timeout', message: error.message, timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : undefined };
@@ -146,7 +146,7 @@ function toRecordedError(error: unknown): RecordedError {
  * Rebuilds the thrown error, not merely its text. `runCollector` classifies a timeout, a 429 and a 500
  * differently, so a replayed failure has to arrive as the same type to reach the same status.
  */
-function reviveError(recorded: RecordedError, url: string): Error {
+export function reviveRecordedError(recorded: RecordedError, url: string): Error {
   switch (recorded.kind) {
     case 'timeout':
       return new TimeoutError(recorded.timeoutMs ?? 0);
@@ -170,7 +170,7 @@ export async function capture<T>(descriptor: Descriptor, codec: Codec<T>, run: (
   const context = storage.getStore();
   if (!context) return run();
 
-  const key = keyOf(descriptor);
+  const key = exchangeKey(descriptor);
 
   if (context.mode === 'replay') {
     const recorded = context.byKey.get(key);
@@ -183,7 +183,7 @@ export async function capture<T>(descriptor: Descriptor, codec: Codec<T>, run: (
     const index = context.cursor.get(key) ?? 0;
     context.cursor.set(key, index + 1);
     const exchange = recorded[Math.min(index, recorded.length - 1)];
-    if (exchange.error) throw reviveError(exchange.error, descriptor.url);
+    if (exchange.error) throw reviveRecordedError(exchange.error, descriptor.url);
     return codec.decode(exchange);
   }
 
@@ -232,7 +232,7 @@ export async function withHttpReplay<T>(
   const byKey = new Map<string, Exchange[]>();
   for (const transcript of transcripts) {
     for (const exchange of transcript?.exchanges ?? []) {
-      const key = keyOf(exchange);
+      const key = exchangeKey(exchange);
       const existing = byKey.get(key);
       if (existing) existing.push(exchange);
       else byKey.set(key, [exchange]);

@@ -1,6 +1,7 @@
 import type { CollectorStatus, SourceId } from './collector';
 import type { CombinationResult } from './scoring/combinations';
-import type { DimensionSubtotal, InapplicableSignal, ReasonFlag } from './scoring/score';
+import type { PolicyName } from './scoring/policies';
+import type { AxisScores, DimensionSubtotal, InapplicableSignal, ReasonFlag } from './scoring/score';
 import type { ObservationResult } from './scoring/observations';
 import type { SignalResult } from './scoring/signals';
 import type { SourceStatus } from './facts';
@@ -15,9 +16,11 @@ export type AnalyzeResponse = {
   analysedAt: string;
   elapsedMs: number;
   modelVersion: string;
+  policy?: PolicyName;
   legitimacy: number;
   risk: number;
   confidence: number;
+  axes: AxisScores;
   verdict: Verdict;
   verdictLabel: string;
   verdictDescription: string;
